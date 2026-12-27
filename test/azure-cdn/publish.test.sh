@@ -224,10 +224,18 @@ EOF
 test_rollback_on_unexpected_read_error() {
   seed_aliases 1.0.0
   az_blob download --name web/v1/lr.js --file "$TMP/lr.js.seed" --overwrite --no-progress -o none
-  # shellcheck disable=SC2016 # $1 is for the hook script, not this shell
-  printf '#!/usr/bin/env bash\n[[ "$1" != web/v1/lr.min.js ]]\n' > "$TMP/hook"
-  chmod +x "$TMP/hook"
-  export AZ_CDN_TEST_READ_HOOK="$TMP/hook"
+  cat > "$TMP/hook" <<EOF
+#!/usr/bin/env bash
+if [[ "\$2" == web/v1/lr.js ]]; then
+  touch "$TMP/hook-fired"
+fi
+EOF
+  cat > "$TMP/read-hook" <<EOF
+#!/usr/bin/env bash
+[[ "\$1" != web/v1/lr.min.js || ! -e "$TMP/hook-fired" ]]
+EOF
+  chmod +x "$TMP/hook" "$TMP/read-hook"
+  export AZ_CDN_TEST_HOOK="$TMP/hook" AZ_CDN_TEST_READ_HOOK="$TMP/read-hook"
   make_dist "$TMP/d101" 1.0.1
   if publish alias 1.0.1 "$TMP/d101"; then
     echo "    expected a failure" >&2
@@ -311,7 +319,108 @@ test_rejects_dist_of_another_version() {
   check "nothing written" test "$(az_blob exists --name web/v1/lr.js --query exists -o tsv)" = false
 }
 
+test_candidate_leaves_live_aliases_alone() {
+  seed_aliases 1.0.0
+  make_dist "$TMP/d101" 1.0.1
+  local before_js before_min
+  before_js="$(etag_of web/v1/lr.js)"
+  before_min="$(etag_of web/v1/lr.min.js)"
+  AZ_CDN_CANDIDATE_ID=123-1 publish candidate 1.0.1 "$TMP/d101"
+  AZ_CDN_CANDIDATE_ID=123-1 publish candidate 1.0.1 "$TMP/d101"
+  check "public alias untouched" test "$(etag_of web/v1/lr.js)" = "$before_js"
+  check "minified alias untouched" test "$(etag_of web/v1/lr.min.js)" = "$before_min"
+  check "candidate is minified" cmp -s <(az_blob download --name web/candidates/123-1/lr.js --file "$TMP/candidate" --overwrite --no-progress -o none && cat "$TMP/candidate") "$TMP/d101/lr.min.js"
+  check "candidate uses alias caching" test "$(az_blob show --name web/candidates/123-1/lr.js --query properties.contentSettings.cacheControl -o tsv)" = "public,max-age=0,s-maxage=60,must-revalidate"
+}
+
+test_release_rollback_keeps_original_bytes_and_cache() {
+  make_dist "$TMP/d100" 1.0.0
+  local file old_cache="public,max-age=0,must-revalidate"
+  for file in lr.js lr.min.js; do
+    az_blob upload --name "web/v1/$file" --file "$TMP/d100/$file" --content-cache-control "$old_cache" --overwrite --no-progress -o none
+  done
+  make_dist "$TMP/d101" 1.0.1
+  publish alias 1.0.1 "$TMP/d101"
+  publish rollback 1.0.1 -
+  publish rollback 1.0.1 -
+  for file in lr.js lr.min.js; do
+    check "$file restored" cmp -s <(alias_body "$file") "$TMP/d100/$file"
+    check "$file old cache restored" test "$(az_blob show --name "web/v1/$file" --query properties.contentSettings.cacheControl -o tsv)" = "$old_cache"
+  done
+  publish alias 1.0.1 "$TMP/d101"
+  seed_alias lr.min.js 1.0.2
+  if publish rollback 1.0.1 -; then
+    echo "    expected stale rollback to fail" >&2
+    return 1
+  fi
+  check "first alias unchanged" test "$(alias_version lr.js)" = 1.0.1
+  check "newer release untouched" test "$(alias_version lr.min.js)" = 1.0.2
+}
+
+test_interrupted_promotion_can_be_rolled_back() {
+  seed_aliases 1.0.0
+  make_dist "$TMP/d101" 1.0.1
+  cat > "$TMP/hook" <<EOF
+#!/usr/bin/env bash
+if [[ "\$2" == web/v1/lr.js ]]; then
+  touch "$TMP/hook-fired"
+fi
+EOF
+  cat > "$TMP/read-hook" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == web/v1/lr.min.js && -e "$TMP/hook-fired" ]]; then
+  kill -KILL "\$PPID"
+fi
+EOF
+  chmod +x "$TMP/hook" "$TMP/read-hook"
+  local rc=0
+  TMPDIR="$TMP" AZ_CDN_TEST_HOOK="$TMP/hook" AZ_CDN_TEST_READ_HOOK="$TMP/read-hook" \
+    publish alias 1.0.1 "$TMP/d101" || rc=$?
+  check "publisher was killed between writes" test "$rc" -eq 137
+  check "lr.js was promoted" test "$(alias_version lr.js)" = 1.0.1
+  check "lr.min.js still holds its previous version" test "$(alias_version lr.min.js)" = 1.0.0
+  publish rollback 1.0.1 -
+  check "lr.js restored" test "$(alias_version lr.js)" = 1.0.0
+  check "lr.min.js still at 1.0.0" test "$(alias_version lr.min.js)" = 1.0.0
+}
+
+test_failed_rollback_can_resume() {
+  seed_aliases 1.0.0
+  make_dist "$TMP/d101" 1.0.1
+  publish alias 1.0.1 "$TMP/d101"
+  cat > "$TMP/hook" <<'EOF'
+#!/usr/bin/env bash
+[[ "$2" != web/v1/lr.min.js ]]
+EOF
+  chmod +x "$TMP/hook"
+  if AZ_CDN_TEST_HOOK="$TMP/hook" publish rollback 1.0.1 -; then
+    echo "    expected a failure" >&2
+    return 1
+  fi
+  check "lr.js stays restored" test "$(alias_version lr.js)" = 1.0.0
+  check "lr.min.js still at the failed release" test "$(alias_version lr.min.js)" = 1.0.1
+  check "restored version reported" grep -Fq 'web/v1/lr.js currently at origin: 1.0.0' "$TMP/out"
+  check "remaining version reported" grep -Fq 'web/v1/lr.min.js currently at origin: 1.0.1' "$TMP/out"
+  check "rollback workflow command and version reported" grep -Fxq \
+    'Retry rollback: gh workflow run deploy-cdn.yml --repo linkrunner-labs/web-sdk --ref main -f operation=rollback -f version=1.0.1' "$TMP/out"
+  local restored_etag
+  restored_etag="$(etag_of web/v1/lr.js)"
+  publish rollback 1.0.1 -
+  check "retry leaves the restored blob alone" test "$(etag_of web/v1/lr.js)" = "$restored_etag"
+  check "retry restores lr.min.js" test "$(alias_version lr.min.js)" = 1.0.0
+}
+
+test_azurite_container_has_generic_name() {
+  local name
+  name="$(docker inspect --format '{{.Name}}' "$AZURITE_CONTAINER_NAME")"
+  check "container has an SDK test name" grep -Eq '^/sdk-azurite-[0-9]+$' <<< "$name"
+}
+
 TESTS=(
+  test_candidate_leaves_live_aliases_alone
+  test_release_rollback_keeps_original_bytes_and_cache
+  test_interrupted_promotion_can_be_rolled_back
+  test_failed_rollback_can_resume
   test_fresh_create
   test_normal_advance
   test_advances_from_a_readable_alias
@@ -327,6 +436,9 @@ TESTS=(
   test_versioned_write_once
   test_rejects_dist_of_another_version
 )
+
+# The Docker runner supplies the name of its Azurite container.
+[[ -z "${AZURITE_CONTAINER_NAME:-}" ]] || TESTS+=(test_azurite_container_has_generic_name)
 
 # ONLY="test_a test_b" runs a subset.
 [[ -z "${ONLY:-}" ]] || read -r -a TESTS <<< "$ONLY"
