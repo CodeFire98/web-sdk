@@ -32,11 +32,12 @@ make_dist() {
   printf '!function(){var _version="%s";/* min %s */}();\n' "$2" "${3:-a}" > "$1/lr.min.js"
 }
 
-# seed_alias <file> <version> [variant]: writes web/v1/<file> directly, like another run would.
+# seed_alias <file> <version> [variant]: writes web/v1/<file> directly, like another run would
+# (every alias holds the minified build).
 seed_alias() {
   local d="$TMP/seed-$RANDOM$RANDOM"
   make_dist "$d" "$2" "${3:-a}"
-  az_blob upload --name "web/v1/$1" --file "$d/$1" --overwrite --no-progress -o none
+  az_blob upload --name "web/v1/$1" --file "$d/lr.min.js" --overwrite --no-progress -o none
 }
 
 seed_aliases() {
@@ -100,7 +101,10 @@ test_fresh_create() {
   publish alias 1.0.1 "$TMP/d101"
   check "lr.js at 1.0.1" test "$(alias_version lr.js)" = 1.0.1
   check "lr.min.js at 1.0.1" test "$(alias_version lr.min.js)" = 1.0.1
-  check "alias cache-control" test "$(az_blob show --name web/v1/lr.js --query properties.contentSettings.cacheControl -o tsv)" = "public,max-age=0,must-revalidate"
+  local file
+  for file in lr.js lr.min.js; do
+    check "$file cache-control" test "$(az_blob show --name "web/v1/$file" --query properties.contentSettings.cacheControl -o tsv)" = "public,max-age=0,s-maxage=60,must-revalidate"
+  done
   check "alias content-type" test "$(az_blob show --name web/v1/lr.min.js --query properties.contentSettings.contentType -o tsv)" = "application/javascript"
 }
 
@@ -110,7 +114,18 @@ test_normal_advance() {
   publish alias 1.0.1 "$TMP/d101"
   check "lr.js at 1.0.1" test "$(alias_version lr.js)" = 1.0.1
   check "lr.min.js at 1.0.1" test "$(alias_version lr.min.js)" = 1.0.1
-  check "bytes are the build's" cmp -s <(alias_body lr.js) "$TMP/d101/lr.js"
+  check "lr.js holds the minified build" cmp -s <(alias_body lr.js) "$TMP/d101/lr.min.js"
+  check "lr.min.js holds the minified build" cmp -s <(alias_body lr.min.js) "$TMP/d101/lr.min.js"
+}
+
+# Until 0.1.24 the lr.js alias held the readable build.
+test_advances_from_a_readable_alias() {
+  make_dist "$TMP/d100" 1.0.0
+  az_blob upload --name web/v1/lr.js --file "$TMP/d100/lr.js" --overwrite --no-progress -o none
+  seed_alias lr.min.js 1.0.0
+  make_dist "$TMP/d101" 1.0.1
+  publish alias 1.0.1 "$TMP/d101"
+  check "lr.js holds the new minified build" cmp -s <(alias_body lr.js) "$TMP/d101/lr.min.js"
 }
 
 test_older_retry_skips() {
@@ -299,6 +314,7 @@ test_rejects_dist_of_another_version() {
 TESTS=(
   test_fresh_create
   test_normal_advance
+  test_advances_from_a_readable_alias
   test_older_retry_skips
   test_same_version_same_bytes_noop
   test_same_version_different_bytes_fails

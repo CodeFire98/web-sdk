@@ -6,7 +6,8 @@
 #       Write-once upload of web/v<version>/lr.js and lr.min.js. An existing blob with the same
 #       bytes only gets its headers re-set; different bytes are refused.
 #   azure-cdn-publish.sh alias <version> <dist-dir>
-#       Moves web/v1/lr.js and web/v1/lr.min.js to <version>, never backward:
+#       Moves web/v1/lr.js and web/v1/lr.min.js to <version>, never backward. Both hold the
+#       minified build; the readable one stays at web/v<version>/lr.js:
 #       - The current alias's SDK version is read from its bytes (the _version the build embeds).
 #         A newer alias is left alone (a retried older run is a no-op). The same version with the
 #         same bytes is a no-op; the same version with different bytes is an error.
@@ -56,7 +57,11 @@ MAX_ATTEMPTS=5
 FILES=(lr.js lr.min.js)
 CONTENT_TYPE="application/javascript"
 CACHE_IMMUTABLE="public,max-age=31536000,immutable"
-CACHE_ALIAS="public,max-age=0,must-revalidate"
+# Front Door keeps the aliases for 1 minute in each of up to four cache layers, so an old release
+# is gone after 4 minutes, also without a purge. Browsers must ask on every page load (max-age=0):
+# nothing can be pulled back from a visitor's browser.
+CACHE_ALIAS="public,max-age=0,s-maxage=60,must-revalidate"
+ALIAS_BUILD=lr.min.js
 
 WORK="$(mktemp -d)"
 # alias mode: any exit before both aliases are verified (including die on an unexpected storage
@@ -189,7 +194,7 @@ declare -A WROTE_ETAG=() HAD_PREVIOUS=()
 
 # advance_alias <file>: returns 0 when the alias is at our version or newer, 1 on failure.
 advance_alias() {
-  local file="$1" name="web/v1/$1" src="$DIST/$1"
+  local file="$1" name="web/v1/$1" src="$DIST/$ALIAS_BUILD"
   local ours current attempt rc
   local previous="$WORK/$file.previous"
   local -a condition
@@ -256,7 +261,7 @@ verify_alias() {
   fi
   current="$(sdk_version "$WORK/$file.now")"
   if [[ "$current" == "$VERSION" ]]; then
-    [[ "$(sha "$WORK/$file.now")" == "$(sha "$DIST/$file")" ]] && return 0
+    [[ "$(sha "$WORK/$file.now")" == "$(sha "$DIST/$ALIAS_BUILD")" ]] && return 0
     echo "::error::$name is at $VERSION but does not hold this build's bytes" >&2
     return 1
   fi

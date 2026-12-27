@@ -39,8 +39,8 @@
    * attribute is the better mechanism and it exists (`data-domain`), but using
    * it means the customer edits their page, and everyone already integrated
    * keeps sending to the blocked domain until they get round to it.
-   * The table moves them without their doing anything, because the bundle is
-   * served from our CDN behind a `max-age=0, must-revalidate` alias.
+   * The table moves them without their doing anything, because browsers ask our
+   * CDN for the bundle on every page load.
    *
    * Adding an entry has a hard prerequisite: the host must already answer POST
    * /web/ingest. A CNAME and a certificate are not enough — the LB hands
@@ -1951,7 +1951,7 @@
     send(payload);
   };
   window.lr.getAppDownloadURL = getAppDownloadURL;
-  window.lr._version = '0.1.24';
+  window.lr._version = '0.1.25';
 
   // The landing's click ids and UTMs before any queued call is replayed: a call queued
   // before the script loaded was most likely made on this landing, so it belongs to its

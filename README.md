@@ -13,7 +13,7 @@ Web attribution SDK for [Linkrunner](https://linkrunner.io) — track page views
 - AI search engine detection (ChatGPT, Perplexity, Claude, Gemini, and more)
 - Bot detection
 - Performance metrics collection
-- Lightweight (~10KB minified), zero dependencies
+- Lightweight (~9KB compressed), zero dependencies
 - Works with any framework or plain HTML
 
 ## Installation
@@ -156,6 +156,11 @@ You need two routes on your origin:
 customer shares is a pattern someone can write one filter rule against; a path
 unique to your site is not. Anything that does not read as analytics works —
 `/api/metrics-relay`, `/s/e`, whatever fits your app.
+
+Let your proxy pass our `Cache-Control` header on unchanged. Some proxies tell browsers
+to keep scripts longer than we do, and your visitors then stay on an old SDK for that
+long. On Cloudflare, add a Cache Rule for this path with *Browser TTL* set to *Respect
+origin*.
 
 ### Next.js
 
@@ -326,8 +331,9 @@ rewrite, not when you can.
 #### If you cannot edit the page at all
 
 Tell us the subdomain and we will ship the mapping inside the bundle, keyed to
-your project token. Nothing on your side changes: the bundle is served behind a
-`max-age=0, must-revalidate` alias, so your pages pick it up on their next load.
+your project token. Nothing on your side changes: browsers ask our CDN for the
+bundle on every page load, and the CDN renews its copy every minute, so your pages
+pick it up within minutes of our release.
 It does not lock you in either — `data-domain` and `data-endpoint` both win over
 it, so you can move or revert yourself later without waiting on a release from
 us.
@@ -572,6 +578,12 @@ All logs are prefixed with `[Linkrunner]` in the console:
 - **Payloads** — full request body sent to the collection endpoint
 - **Transport** — which method was used (fetch, then sendBeacon, then XHR)
 - **Errors** — any caught errors are logged via `console.error`
+
+### Reading the hosted code
+
+The hosted `lr.js` is minified. The same release as readable code is at
+`https://cdn.linkrunner.io/web/v<version>/lr.js`, and `lr._version` in the console says
+which version a page runs.
 
 ## User identification
 

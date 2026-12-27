@@ -26,6 +26,11 @@ jobs:
 
       - run: npm run build
 
+      - name: Run the tests on the hosted build
+        run: npm test
+        env:
+          LR_SDK_FILE: dist/lr.min.js
+
       - name: Verify build version
         shell: bash
         run: |
@@ -146,12 +151,15 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: bash scripts/azure-cdn-publish.sh alias "$VERSION" dist
 
+      # Not needed for a release to arrive: old copies expire within 4 minutes (s-maxage=60 in up to
+      # four cache layers). Front Door rejects a purge while the previous one still runs, 4 to 12
+      # minutes, and a quick rollback must not end red for that.
       - name: Purge hosted v1 from Front Door
+        continue-on-error: true
         run: |
           set -euo pipefail
-          # The aliases are served with max-age=0, so Front Door revalidates them anyway; the purge
-          # drops any compressed copy it still holds. Without --no-wait the command returns when
-          # the purge has finished; timeout bounds each attempt.
+          # Without --no-wait the command returns when the purge has finished; timeout bounds each
+          # attempt.
           for attempt in 1 2 3; do
             if timeout 900 az afd endpoint purge \
               --resource-group "$AFD_RESOURCE_GROUP" \
