@@ -44,6 +44,13 @@ interface LinkrunnerScriptProps {
    * the events Hotstar supports (purchase, signup, …) from `lr.track`.
    */
   hotstarPixelId?: string
+  /**
+   * Extra URL parameters whose values are replaced with `REDACTED` in every URL the
+   * SDK sends (page, entry page, referrer), e.g. `['url', 'email']`. Names match whole
+   * and ignore case. Sign-in parameters such as `access_token`, `token_hash` and
+   * `password` are always redacted and need no entry here.
+   */
+  redactParams?: string[]
 }
 
 export function LinkrunnerScript({
@@ -54,6 +61,7 @@ export function LinkrunnerScript({
   spa,
   debug,
   hotstarPixelId,
+  redactParams,
 }: LinkrunnerScriptProps) {
   const dataAttrs: Record<string, string> = {
     'data-token': token,
@@ -69,6 +77,10 @@ export function LinkrunnerScript({
 
   if (hotstarPixelId) {
     dataAttrs['data-hotstar-pixel-id'] = hotstarPixelId
+  }
+
+  if (redactParams && redactParams.length) {
+    dataAttrs['data-redact-params'] = redactParams.join(',')
   }
 
   if (spa === false) {

@@ -231,6 +231,21 @@
   var SPA_ENABLED = configObj.spa !== false
     && !(scriptTag && scriptTag.getAttribute('data-spa') === 'false');
 
+  // Extra URL parameter names whose values never leave the page, on top of the built-in
+  // list (see SENSITIVE URL PARAMETERS). An array in LinkrunnerConfig.redactParams, or
+  // comma-separated in data-redact-params. Names match whole and ignore case.
+  var EXTRA_REDACTED_PARAMS = (function() {
+    var raw = configObj.redactParams;
+    if (raw === undefined || raw === null) raw = scriptTag && scriptTag.getAttribute('data-redact-params');
+    var list = Object.prototype.toString.call(raw) === '[object Array]' ? raw : String(raw || '').split(',');
+    var names = [];
+    for (var i = 0; i < list.length; i++) {
+      var name = String(list[i] === undefined || list[i] === null ? '' : list[i]).replace(/^\s+|\s+$/g, '').toLowerCase();
+      if (name) names.push(name);
+    }
+    return names;
+  })();
+
   var DEBUG = (function() {
     if (configObj.debug === true) return true;
     if (configObj.debug === false) return false;
@@ -525,10 +540,93 @@
     try { return new URL(referrer).hostname; } catch (e) { logError('Failed to parse referrer URL', e); return ''; }
   }
 
+  // ============================================================
+  // SENSITIVE URL PARAMETERS
+  // ============================================================
+
+  // The page URL, the entry page and the referrer are sent as the browser has them, and
+  // sign-in flows put credentials there: a password-reset or magic link lands on
+  // #access_token=...&refresh_token=..., an email confirmation on ?token_hash=..., a
+  // Firebase action link on ?oobCode=.... Whoever holds one of those values can sign in
+  // as the visitor, so the value is replaced with REDACTED before anything is stored or
+  // sent. The parameter's name stays, and every other parameter is passed through byte
+  // for byte: the collector reads campaign params back out of page_url.
+  //
+  // A name is sensitive when it contains one of the PARTS (access_token, id_token,
+  // token_hash, reset_password_token, client_secret, user[password], apiKey, ...) or is
+  // exactly one of the NAMES, or one the site listed in redactParams. Both compare
+  // lowercased and URL-decoded. `code` and `state` are deliberately not here: sites use
+  // `code` for coupons and referrals, and an OAuth code is of no use without the verifier
+  // or secret that never appears in a URL. A site that wants them gone lists them.
+  //
+  // Only query strings and hashes are read. A secret inside the path
+  // (/reset/<token>/) is not recognised.
+  var REDACTED = 'REDACTED';
+  var SENSITIVE_PARAM_PARTS = ['token', 'secret', 'passw', 'pwd', 'credential', 'apikey', 'api_key', 'api-key', 'jwt', 'signature'];
+  var SENSITIVE_PARAM_NAMES = ['auth', 'authorization', 'pass', 'otp', 'oobcode', 'sessionid', 'session_id', 'phpsessid', 'jsessionid', 'assertion', 'samlresponse'];
+
+  function isSensitiveParam(rawName) {
+    var name = rawName;
+    try { name = decodeURIComponent(rawName.replace(/\+/g, ' ')); } catch (e) { /* a malformed escape: match the name as written */ }
+    name = name.replace(/^\s+|\s+$/g, '').toLowerCase();
+    if (!name) return false;
+    var i;
+    for (i = 0; i < SENSITIVE_PARAM_NAMES.length; i++) if (name === SENSITIVE_PARAM_NAMES[i]) return true;
+    for (i = 0; i < EXTRA_REDACTED_PARAMS.length; i++) if (name === EXTRA_REDACTED_PARAMS[i]) return true;
+    for (i = 0; i < SENSITIVE_PARAM_PARTS.length; i++) if (name.indexOf(SENSITIVE_PARAM_PARTS[i]) !== -1) return true;
+    return false;
+  }
+
+  // 'a=1&access_token=xyz' -> 'a=1&access_token=REDACTED'. Returns the same string when
+  // nothing in it is sensitive.
+  function redactParams(params) {
+    if (!params || params.indexOf('=') === -1) return params;
+    var pairs = params.split('&');
+    var changed = false;
+    for (var i = 0; i < pairs.length; i++) {
+      var eq = pairs[i].indexOf('=');
+      // No name, or nothing after the '=': there is no value to hide.
+      if (eq < 1 || eq === pairs[i].length - 1) continue;
+      if (!isSensitiveParam(pairs[i].substring(0, eq))) continue;
+      pairs[i] = pairs[i].substring(0, eq + 1) + REDACTED;
+      changed = true;
+    }
+    return changed ? pairs.join('&') : params;
+  }
+
+  // location.search, with its leading '?'.
+  function redactSearch(search) {
+    if (!search) return '';
+    return search.charAt(0) === '?' ? '?' + redactParams(search.substring(1)) : redactParams(search);
+  }
+
+  // location.hash, with its leading '#'. A hash holds params either on their own
+  // (#access_token=..., what OAuth and Supabase return) or after a hash route
+  // (#/callback?token=...); the route itself is kept.
+  function redactHash(hash) {
+    if (!hash) return '';
+    var q = hash.indexOf('?');
+    if (q !== -1) return hash.substring(0, q + 1) + redactParams(hash.substring(q + 1));
+    return hash.charAt(0) === '#' ? '#' + redactParams(hash.substring(1)) : redactParams(hash);
+  }
+
+  // A whole URL: the page's own, the entry page, the referrer. Split by hand so a URL the
+  // URL class would reject, or re-encode, still comes out with its secrets removed and
+  // everything else untouched.
+  function redactUrl(url) {
+    if (!url || typeof url !== 'string') return '';
+    var h = url.indexOf('#');
+    var hash = h === -1 ? '' : url.substring(h);
+    var rest = h === -1 ? url : url.substring(0, h);
+    var q = rest.indexOf('?');
+    if (q !== -1) rest = rest.substring(0, q + 1) + redactParams(rest.substring(q + 1));
+    return rest + redactHash(hash);
+  }
+
   function getCanonicalUrl() {
     try {
       var link = document.querySelector('link[rel="canonical"]');
-      return link ? link.getAttribute('href') || '' : '';
+      return link ? redactUrl(link.getAttribute('href') || '') : '';
     } catch (e) { logError('Failed to get canonical URL', e); return ''; }
   }
 
@@ -1559,7 +1657,7 @@
 
     // Set entry page on first page of session
     if (count <= 1 && eventType === 'page_view') {
-      safeSet(sessionStorage, 'lr_entry', location.href);
+      safeSet(sessionStorage, 'lr_entry', redactUrl(location.href));
     }
 
     var payload = {
@@ -1577,12 +1675,13 @@
       is_new_visitor: visitor.isNew ? 1 : 0,
 
       // Page
-      page_url: location.href,
+      // Every URL below goes through the redact* helpers (SENSITIVE URL PARAMETERS).
+      page_url: redactUrl(location.href),
       page_path: location.pathname,
       page_title: document.title || '',
-      page_hash: location.hash || '',
-      page_search: location.search || '',
-      document_referrer: document.referrer || '',
+      page_hash: redactHash(location.hash),
+      page_search: redactSearch(location.search),
+      document_referrer: redactUrl(document.referrer),
       referring_domain: referringDomain,
       canonical_url: getCanonicalUrl(),
 
@@ -1608,7 +1707,8 @@
 
       // Session
       session_page_count: count,
-      entry_page: safeGet(sessionStorage, 'lr_entry') || location.href,
+      // Redacted again on the way out: a tab opened under an older build stored it raw.
+      entry_page: redactUrl(safeGet(sessionStorage, 'lr_entry') || location.href),
 
       // Traffic source
       traffic_source_type: trafficSource.type,
@@ -1704,11 +1804,11 @@
     // Deduplicate — skip if URL hasn't changed (can happen with replaceState)
     var currentUrl = location.href;
     if (currentUrl === lastPageUrl) {
-      log('Page view skipped (duplicate URL)', currentUrl);
+      log('Page view skipped (duplicate URL)', redactUrl(currentUrl));
       return;
     }
     lastPageUrl = currentUrl;
-    log('Collecting page view', currentUrl);
+    log('Collecting page view', redactUrl(currentUrl));
 
     var payload = buildPayload('page_view', '', null);
 
@@ -1951,7 +2051,7 @@
     send(payload);
   };
   window.lr.getAppDownloadURL = getAppDownloadURL;
-  window.lr._version = '0.1.25';
+  window.lr._version = '0.1.26';
 
   // The landing's click ids and UTMs before any queued call is replayed: a call queued
   // before the script loaded was most likely made on this landing, so it belongs to its

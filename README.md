@@ -12,8 +12,9 @@ Web attribution SDK for [Linkrunner](https://linkrunner.io) — track page views
 - Traffic source classification (paid, organic, social, AI search, referral, direct)
 - AI search engine detection (ChatGPT, Perplexity, Claude, Gemini, and more)
 - Bot detection
+- Sign-in tokens and passwords in the URL are redacted before anything is sent
 - Performance metrics collection
-- Lightweight (~9KB compressed), zero dependencies
+- Lightweight (~10KB compressed), zero dependencies
 - Works with any framework or plain HTML
 
 ## Installation
@@ -101,6 +102,7 @@ Events can be queued before the script loads — they'll be replayed automatical
 | `data-spa`      | No       | Set to `"false"` to disable SPA mode                 | `true`                                 |
 | `data-debug`    | No       | `"true"` / `"false"` to force debug mode             | Auto                                   |
 | `data-hotstar-pixel-id` | No | Your JioHotstar pixel id. Loads Hotstar's pixel and forwards supported events. See [JioHotstar](#jiohotstar) | off |
+| `data-redact-params` | No | Extra URL parameters to redact, comma-separated, e.g. `"url,email"`. See [Sensitive URL parameters](#sensitive-url-parameters) | Sign-in parameters only |
 
 With neither set, events go to `https://api.linkrunner.io/web/ingest` — or to
 your own subdomain, if we have one on file for your token.
@@ -119,7 +121,8 @@ You can also configure via `window.LinkrunnerConfig` before the script loads:
     token: 'YOUR_PROJECT_TOKEN',
     domain: 'lr.your-domain.com', // optional, your first-party collection host
     spa: true,  // optional, default true
-    debug: true // optional, auto-detected on localhost
+    debug: true, // optional, auto-detected on localhost
+    redactParams: ['url', 'email'] // optional, extra URL parameters to redact
   }
 </script>
 <script src="https://cdn.linkrunner.io/web/v1/lr.js" defer></script>
@@ -425,6 +428,61 @@ server-to-server from your backend, where you hold a secret the browser never
 sees. Client-side collection is the right tool for behavioural analytics and the
 wrong one for anything you must be able to prove.
 
+## Sensitive URL parameters
+
+Every event carries the page URL, the session's entry page and the referrer. Sign-in
+flows put credentials in those URLs: a password-reset or magic link lands on
+`#access_token=...&refresh_token=...`, an email confirmation on `?token_hash=...`.
+Anyone holding such a value can sign in as the visitor, so the SDK replaces it with
+`REDACTED` in the browser, before the event is built:
+
+```
+https://app.example.com/reset#access_token=eyJhbGci...&type=recovery
+https://app.example.com/reset#access_token=REDACTED&type=recovery
+```
+
+The parameter's name stays and every other parameter is sent unchanged, so UTMs, click
+IDs and your own parameters are not affected. This covers the query string and the
+hash, including a hash route such as `#/callback?token=...`, in `page_url`,
+`page_search`, `page_hash`, `entry_page`, `document_referrer` and `canonical_url`.
+
+A parameter is redacted when its name, ignoring case:
+
+| Rule | Names |
+| ---- | ----- |
+| Contains | `token`, `secret`, `passw`, `pwd`, `credential`, `apikey`, `api_key`, `api-key`, `jwt`, `signature` |
+| Is exactly | `auth`, `authorization`, `pass`, `otp`, `oobCode`, `sessionid`, `session_id`, `PHPSESSID`, `jsessionid`, `assertion`, `SAMLResponse` |
+
+So `access_token`, `refresh_token`, `id_token`, `token_hash`, `reset_password_token`,
+`client_secret`, `user[password]` and `apiKey` are all covered without any setup.
+
+### Redacting your own parameters
+
+List any other parameter that holds something private, such as a shared link, an email
+address or a search term. Names match whole and ignore case:
+
+```html
+<script
+  src="https://cdn.linkrunner.io/web/v1/lr.js"
+  data-token="YOUR_PROJECT_TOKEN"
+  data-redact-params="url,email"
+  defer
+></script>
+```
+
+Or `redactParams: ['url', 'email']` in `window.LinkrunnerConfig`, or the `redactParams`
+prop of `LinkrunnerScript`.
+
+### What it does not cover
+
+- `code` and `state` are not redacted by default. Sites use `code` for coupons and
+  referrals, and an OAuth authorization code cannot be redeemed without the verifier or
+  client secret, which never appear in a URL. Add them to `data-redact-params` if you
+  want them removed.
+- A secret inside the path, such as `/reset/<token>/`, is not recognised. Only query
+  strings and hashes are read.
+- `event_data` you pass to `lr.track()` is sent as you give it.
+
 ## Payload encryption (optional)
 
 Events can be sealed in the browser so only Linkrunner can read them.
@@ -573,7 +631,7 @@ All logs are prefixed with `[Linkrunner]` in the console:
 - **Initialization** — token, endpoint, SPA mode
 - **Identity** — visitor ID, session ID, new visitor detection
 - **URL params** — UTMs and click IDs extracted from the current URL
-- **Page views** — URL being tracked, SPA navigation events
+- **Page views** — URL being tracked (with [sensitive parameters](#sensitive-url-parameters) redacted), SPA navigation events
 - **Custom events** — event name and data passed to `lr.track()`
 - **Payloads** — full request body sent to the collection endpoint
 - **Transport** — which method was used (fetch, then sendBeacon, then XHR)
