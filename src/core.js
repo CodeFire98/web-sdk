@@ -231,20 +231,29 @@
   var SPA_ENABLED = configObj.spa !== false
     && !(scriptTag && scriptTag.getAttribute('data-spa') === 'false');
 
-  // Extra URL parameter names whose values never leave the page, on top of the built-in
-  // list (see SENSITIVE URL PARAMETERS). An array in LinkrunnerConfig.redactParams, or
-  // comma-separated in data-redact-params. Names match whole and ignore case.
-  var EXTRA_REDACTED_PARAMS = (function() {
-    var raw = configObj.redactParams;
-    if (raw === undefined || raw === null) raw = scriptTag && scriptTag.getAttribute('data-redact-params');
-    var list = Object.prototype.toString.call(raw) === '[object Array]' ? raw : String(raw || '').split(',');
+  // URL parameter names the site adds to, or takes out of, the built-in redaction list
+  // (see SENSITIVE URL PARAMETERS). An array in LinkrunnerConfig, comma-separated on the
+  // script tag; both are read. Names match whole and ignore case. A bad value never
+  // stops the SDK loading: it is read as an empty list.
+  function readParamNames(configValue, attrName) {
     var names = [];
-    for (var i = 0; i < list.length; i++) {
-      var name = String(list[i] === undefined || list[i] === null ? '' : list[i]).replace(/^\s+|\s+$/g, '').toLowerCase();
-      if (name) names.push(name);
-    }
+    try {
+      var sources = [configValue, scriptTag && scriptTag.getAttribute(attrName)];
+      for (var s = 0; s < sources.length; s++) {
+        var raw = sources[s];
+        if (raw === undefined || raw === null) continue;
+        var list = Object.prototype.toString.call(raw) === '[object Array]' ? raw : String(raw).split(',');
+        for (var i = 0; i < list.length; i++) {
+          if (typeof list[i] !== 'string') continue;
+          var name = list[i].trim().toLowerCase();
+          if (name) names.push(name);
+        }
+      }
+    } catch (e) { /* an object that cannot be read as a list of names */ }
     return names;
-  })();
+  }
+  var EXTRA_REDACTED_PARAMS = readParamNames(configObj.redactParams, 'data-redact-params');
+  var KEPT_PARAMS = readParamNames(configObj.keepParams, 'data-keep-params');
 
   var DEBUG = (function() {
     if (configObj.debug === true) return true;
@@ -549,78 +558,174 @@
   // #access_token=...&refresh_token=..., an email confirmation on ?token_hash=..., a
   // Firebase action link on ?oobCode=.... Whoever holds one of those values can sign in
   // as the visitor, so the value is replaced with REDACTED before anything is stored or
-  // sent. The parameter's name stays, and every other parameter is passed through byte
-  // for byte: the collector reads campaign params back out of page_url.
+  // sent. The parameter's name stays, and a URL with nothing sensitive in it is passed
+  // through byte for byte: the collector reads campaign params back out of page_url.
   //
   // A name is sensitive when it contains one of the PARTS (access_token, id_token,
   // token_hash, reset_password_token, client_secret, user[password], apiKey, ...) or is
-  // exactly one of the NAMES, or one the site listed in redactParams. Both compare
-  // lowercased and URL-decoded. `code` and `state` are deliberately not here: sites use
-  // `code` for coupons and referrals, and an OAuth code is of no use without the verifier
-  // or secret that never appears in a URL. A site that wants them gone lists them.
+  // exactly one of the NAMES, or one the site listed in redactParams. All compare
+  // lowercased and URL-decoded; an exact name also matches as the last key of a nested
+  // name (user[auth], creds.otp, auth[]). NOT_SENSITIVE names and the site's keepParams
+  // are never redacted; those match the whole name only. `code` and `state` are deliberately not here: sites use `code` for
+  // coupons and referrals, and an OAuth code is of no use without the verifier or secret
+  // that never appears in a URL. A site that wants them gone lists them.
   //
   // Only query strings and hashes are read. A secret inside the path
-  // (/reset/<token>/) is not recognised.
+  // (/reset/<token>/, ;jsessionid=...) is not recognised.
+  //
+  // Everything here runs on every event, on text a link's author controls, so it is
+  // written without regular expressions that can backtrack: the work is linear in the
+  // length of the URL.
   var REDACTED = 'REDACTED';
-  var SENSITIVE_PARAM_PARTS = ['token', 'secret', 'passw', 'pwd', 'credential', 'apikey', 'api_key', 'api-key', 'jwt', 'signature'];
-  var SENSITIVE_PARAM_NAMES = ['auth', 'authorization', 'pass', 'otp', 'oobcode', 'sessionid', 'session_id', 'phpsessid', 'jsessionid', 'assertion', 'samlresponse'];
+  var SENSITIVE_PARAM_PARTS = ['token', 'secret', 'passw', 'pwd', 'passcode', 'passphrase', 'passkey', 'credential',
+    'apikey', 'api_key', 'api-key', 'privatekey', 'private_key', 'accesskey', 'access_key', 'authkey', 'auth_key',
+    'jwt', 'signature', 'sessionid', 'session_id', 'session-id', 'sessid', 'assertion'];
+  var SENSITIVE_PARAM_NAMES = ['auth', 'authorization', 'bearer', 'pass', 'pw', 'otp', 'otp_code', 'otpcode',
+    'email_otp', 'one_time_code', 'verification_code', 'auth_code', 'authcode', 'oobcode', 'sig', 'samlresponse',
+    '__clerk_ticket'];
+  // Contain a PART and carry no credential: the OAuth token type, and the ids that
+  // token (NFT, coin) pages are addressed by.
+  var NOT_SENSITIVE_PARAM_NAMES = ['token_type', 'tokentype', 'token_id', 'tokenid', 'token_address', 'tokenaddress', 'tokens'];
 
-  function isSensitiveParam(rawName) {
-    var name = rawName;
-    try { name = decodeURIComponent(rawName.replace(/\+/g, ' ')); } catch (e) { /* a malformed escape: match the name as written */ }
-    name = name.replace(/^\s+|\s+$/g, '').toLowerCase();
-    if (!name) return false;
-    var i;
-    for (i = 0; i < SENSITIVE_PARAM_NAMES.length; i++) if (name === SENSITIVE_PARAM_NAMES[i]) return true;
-    for (i = 0; i < EXTRA_REDACTED_PARAMS.length; i++) if (name === EXTRA_REDACTED_PARAMS[i]) return true;
-    for (i = 0; i < SENSITIVE_PARAM_PARTS.length; i++) if (name.indexOf(SENSITIVE_PARAM_PARTS[i]) !== -1) return true;
+  function inList(list, a, b) {
+    for (var i = 0; i < list.length; i++) if (list[i] === a || list[i] === b) return true;
     return false;
+  }
+
+  // The last key of a nested name: 'user[auth]', 'creds.otp', 'auth[]' and 'otp[0]' give
+  // 'auth', 'otp', 'auth' and 'otp'.
+  function leafName(name) {
+    var leaf = name;
+    while (leaf.charAt(leaf.length - 1) === ']') {
+      var open = leaf.lastIndexOf('[');
+      if (open === -1) break;
+      var inner = leaf.substring(open + 1, leaf.length - 1);
+      leaf = leaf.substring(0, open);
+      // An empty or numbered group ('[]', '[0]') is an array index, not a key.
+      if (inner !== '' && isNaN(inner)) { leaf = inner; break; }
+    }
+    return leaf.substring(leaf.lastIndexOf('.') + 1);
+  }
+
+  // `inValue`: the name was found inside another parameter's value (a return URL), where
+  // most text is not a parameter name at all. Text with a space in it is prose.
+  function isSensitiveParam(rawName, inValue) {
+    var name = rawName;
+    try { name = decodeURIComponent(rawName.split('+').join(' ')); } catch (e) { /* a malformed escape: match the name as written */ }
+    name = name.trim().toLowerCase();
+    if (!name || (inValue && name.indexOf(' ') !== -1)) return false;
+    var leaf = leafName(name);
+    if (inList(EXTRA_REDACTED_PARAMS, name, leaf)) return true;
+    // Exemptions go by the whole name: keeping 'pass' must not keep 'user[pass]'.
+    if (inList(KEPT_PARAMS, name, name) || inList(NOT_SENSITIVE_PARAM_NAMES, name, name)) return false;
+    if (inList(SENSITIVE_PARAM_NAMES, name, leaf)) return true;
+    for (var i = 0; i < SENSITIVE_PARAM_PARTS.length; i++) if (name.indexOf(SENSITIVE_PARAM_PARTS[i]) !== -1) return true;
+    return false;
+  }
+
+  // The characters that separate one name=value from the next, percent-encoded once or
+  // twice ('%3D', '%253D'), back as themselves. Never throws, unlike decodeURIComponent.
+  var ENCODED_SEPARATORS = { '3d': '=', '3f': '?', '26': '&', '23': '#', '3b': ';', '2f': '/', '25': '%' };
+  function decodeSeparators(value) {
+    if (value.indexOf('%') === -1) return value;
+    var parts = value.split('%');
+    var out = parts[0];
+    for (var i = 1; i < parts.length; i++) {
+      var ch = ENCODED_SEPARATORS[parts[i].substring(0, 2).toLowerCase()];
+      out += ch ? ch + parts[i].substring(2) : '%' + parts[i];
+    }
+    return out;
+  }
+
+  // One '&'-separated piece. Usually a single name=value, but a hash route, a ';'
+  // separator or a URL carried in the value puts further names inside it:
+  // '/reset?x=1#access_token=abc', 'a=1;token=abc', 'next=/cb?token=abc',
+  // 'next=%2Fcb%3Ftoken%3Dabc'. Every name that follows a separator is checked, and from
+  // the first sensitive one on, the rest of the piece is hidden.
+  //
+  // `inValue`: the pair comes from another parameter's value. `atStart`: it is the first
+  // piece of that value, whose opening text is the value itself and not a name. Without
+  // this, a base64 click id that ends in '%3D%3D' reads as name=value and is hidden
+  // whenever its letters happen to spell 'pwd' or 'jwt'.
+  function redactPair(pair, inValue, atStart) {
+    var start = 0;
+    var eq = pair.indexOf('=');
+    for (var i = 0; eq !== -1 && i <= pair.length; i++) {
+      var c = pair.charAt(i);
+      if (i < pair.length && c !== '?' && c !== '#' && c !== ';') continue;
+      // The first '=' of this stretch. Looked up again only once it is behind us, so the
+      // whole pair is scanned once however many separators it holds.
+      if (eq < start) eq = pair.indexOf('=', start);
+      // No name, or nothing after the '=': there is no value to hide.
+      if (eq > start && eq < i - 1 && !(atStart && start === 0)) {
+        // A hash route in front of the name ('/cb/auth') is not part of it. Text before
+        // a first '/' is checked too, so 'access_token/v2' is still found.
+        var name = pair.substring(start, eq);
+        var slash = name.indexOf('/');
+        var hide = slash === -1 ? isSensitiveParam(name, inValue)
+          : isSensitiveParam(name.substring(name.lastIndexOf('/') + 1), inValue) ||
+            isSensitiveParam(name.substring(0, slash), inValue);
+        if (!hide && !inValue) {
+          // A return URL in the value: next=https%3A%2F%2Fapp%2Fcb%3Faccess_token%3D...,
+          // encoded once or twice.
+          var value = pair.substring(eq + 1, i);
+          var decoded = decodeSeparators(decodeSeparators(value));
+          hide = decoded !== value && redactParams(decoded, true) !== decoded;
+        }
+        if (hide) return pair.substring(0, eq + 1) + REDACTED;
+      }
+      start = i + 1;
+    }
+    return pair;
   }
 
   // 'a=1&access_token=xyz' -> 'a=1&access_token=REDACTED'. Returns the same string when
   // nothing in it is sensitive.
-  function redactParams(params) {
-    if (!params || params.indexOf('=') === -1) return params;
+  function redactParams(params, inValue) {
+    if (typeof params !== 'string' || params.indexOf('=') === -1) return params;
     var pairs = params.split('&');
     var changed = false;
     for (var i = 0; i < pairs.length; i++) {
-      var eq = pairs[i].indexOf('=');
-      // No name, or nothing after the '=': there is no value to hide.
-      if (eq < 1 || eq === pairs[i].length - 1) continue;
-      if (!isSensitiveParam(pairs[i].substring(0, eq))) continue;
-      pairs[i] = pairs[i].substring(0, eq + 1) + REDACTED;
-      changed = true;
+      var out = redactPair(pairs[i], inValue, inValue && i === 0);
+      if (out !== pairs[i]) { pairs[i] = out; changed = true; }
     }
     return changed ? pairs.join('&') : params;
   }
 
   // location.search, with its leading '?'.
   function redactSearch(search) {
-    if (!search) return '';
-    return search.charAt(0) === '?' ? '?' + redactParams(search.substring(1)) : redactParams(search);
+    if (!search || typeof search !== 'string') return '';
+    try {
+      return search.charAt(0) === '?' ? '?' + redactParams(search.substring(1)) : redactParams(search);
+    } catch (e) { return ''; }
   }
 
   // location.hash, with its leading '#'. A hash holds params either on their own
   // (#access_token=..., what OAuth and Supabase return) or after a hash route
   // (#/callback?token=...); the route itself is kept.
   function redactHash(hash) {
-    if (!hash) return '';
-    var q = hash.indexOf('?');
-    if (q !== -1) return hash.substring(0, q + 1) + redactParams(hash.substring(q + 1));
-    return hash.charAt(0) === '#' ? '#' + redactParams(hash.substring(1)) : redactParams(hash);
+    if (!hash || typeof hash !== 'string') return '';
+    try {
+      // '#', or the '#!' of a hashbang route.
+      var skip = hash.charAt(0) !== '#' ? 0 : hash.charAt(1) === '!' ? 2 : 1;
+      return hash.substring(0, skip) + redactParams(hash.substring(skip));
+    } catch (e) { return ''; }
   }
 
   // A whole URL: the page's own, the entry page, the referrer. Split by hand so a URL the
   // URL class would reject, or re-encode, still comes out with its secrets removed and
-  // everything else untouched.
+  // everything else untouched. If the redaction itself ever fails, the query and hash
+  // are dropped: nothing unchecked is sent.
   function redactUrl(url) {
     if (!url || typeof url !== 'string') return '';
     var h = url.indexOf('#');
     var hash = h === -1 ? '' : url.substring(h);
     var rest = h === -1 ? url : url.substring(0, h);
     var q = rest.indexOf('?');
-    if (q !== -1) rest = rest.substring(0, q + 1) + redactParams(rest.substring(q + 1));
-    return rest + redactHash(hash);
+    if (q === -1) return rest + redactHash(hash);
+    try {
+      return rest.substring(0, q + 1) + redactParams(rest.substring(q + 1)) + redactHash(hash);
+    } catch (e) { return rest.substring(0, q); }
   }
 
   function getCanonicalUrl() {
@@ -1660,6 +1765,12 @@
       safeSet(sessionStorage, 'lr_entry', redactUrl(location.href));
     }
 
+    // A tab opened under an older build stored the entry page raw: redact it on the way
+    // out, and replace the stored copy.
+    var storedEntry = safeGet(sessionStorage, 'lr_entry');
+    var entryPage = redactUrl(storedEntry || location.href);
+    if (storedEntry && storedEntry !== entryPage) safeSet(sessionStorage, 'lr_entry', entryPage);
+
     var payload = {
       // Event
       token: TOKEN,
@@ -1707,8 +1818,7 @@
 
       // Session
       session_page_count: count,
-      // Redacted again on the way out: a tab opened under an older build stored it raw.
-      entry_page: redactUrl(safeGet(sessionStorage, 'lr_entry') || location.href),
+      entry_page: entryPage,
 
       // Traffic source
       traffic_source_type: trafficSource.type,
@@ -1804,11 +1914,11 @@
     // Deduplicate — skip if URL hasn't changed (can happen with replaceState)
     var currentUrl = location.href;
     if (currentUrl === lastPageUrl) {
-      log('Page view skipped (duplicate URL)', redactUrl(currentUrl));
+      if (DEBUG) log('Page view skipped (duplicate URL)', redactUrl(currentUrl));
       return;
     }
     lastPageUrl = currentUrl;
-    log('Collecting page view', redactUrl(currentUrl));
+    if (DEBUG) log('Collecting page view', redactUrl(currentUrl));
 
     var payload = buildPayload('page_view', '', null);
 

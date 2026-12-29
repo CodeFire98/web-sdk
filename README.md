@@ -103,6 +103,7 @@ Events can be queued before the script loads — they'll be replayed automatical
 | `data-debug`    | No       | `"true"` / `"false"` to force debug mode             | Auto                                   |
 | `data-hotstar-pixel-id` | No | Your JioHotstar pixel id. Loads Hotstar's pixel and forwards supported events. See [JioHotstar](#jiohotstar) | off |
 | `data-redact-params` | No | Extra URL parameters to redact, comma-separated, e.g. `"url,email"`. See [Sensitive URL parameters](#sensitive-url-parameters) | Sign-in parameters only |
+| `data-keep-params` | No | Parameters the built-in list would redact and that are not secret on your site, comma-separated, e.g. `"session_id"` | — |
 
 With neither set, events go to `https://api.linkrunner.io/web/ingest` — or to
 your own subdomain, if we have one on file for your token.
@@ -122,7 +123,8 @@ You can also configure via `window.LinkrunnerConfig` before the script loads:
     domain: 'lr.your-domain.com', // optional, your first-party collection host
     spa: true,  // optional, default true
     debug: true, // optional, auto-detected on localhost
-    redactParams: ['url', 'email'] // optional, extra URL parameters to redact
+    redactParams: ['url', 'email'], // optional, extra URL parameters to redact
+    keepParams: ['session_id'] // optional, parameters to leave as they are
   }
 </script>
 <script src="https://cdn.linkrunner.io/web/v1/lr.js" defer></script>
@@ -442,24 +444,42 @@ https://app.example.com/reset#access_token=REDACTED&type=recovery
 ```
 
 The parameter's name stays and every other parameter is sent unchanged, so UTMs, click
-IDs and your own parameters are not affected. This covers the query string and the
-hash, including a hash route such as `#/callback?token=...`, in `page_url`,
-`page_search`, `page_hash`, `entry_page`, `document_referrer` and `canonical_url`.
+IDs and your own parameters are not affected. A URL with nothing sensitive in it is
+sent exactly as the browser has it. This covers the query string and the hash,
+including a hash route such as `#/callback?token=...`, in `page_url`, `page_search`,
+`page_hash`, `entry_page`, `document_referrer` and `canonical_url`.
 
 A parameter is redacted when its name, ignoring case:
 
 | Rule | Names |
 | ---- | ----- |
-| Contains | `token`, `secret`, `passw`, `pwd`, `credential`, `apikey`, `api_key`, `api-key`, `jwt`, `signature` |
-| Is exactly | `auth`, `authorization`, `pass`, `otp`, `oobCode`, `sessionid`, `session_id`, `PHPSESSID`, `jsessionid`, `assertion`, `SAMLResponse` |
+| Contains | `token`, `secret`, `passw`, `pwd`, `passcode`, `passphrase`, `passkey`, `credential`, `apikey`, `api_key`, `api-key`, `privatekey`, `private_key`, `accesskey`, `access_key`, `authkey`, `auth_key`, `jwt`, `signature`, `sessionid`, `session_id`, `session-id`, `sessid`, `assertion` |
+| Is exactly | `auth`, `authorization`, `bearer`, `pass`, `pw`, `otp`, `otp_code`, `otpcode`, `email_otp`, `one_time_code`, `verification_code`, `auth_code`, `authcode`, `oobCode`, `sig`, `SAMLResponse`, `__clerk_ticket` |
+| Never | `token_type`, `tokenType`, `token_id`, `tokenId`, `token_address`, `tokenAddress`, `tokens` |
 
 So `access_token`, `refresh_token`, `id_token`, `token_hash`, `reset_password_token`,
-`client_secret`, `user[password]` and `apiKey` are all covered without any setup.
+`client_secret`, `user[password]`, `apiKey` and `PHPSESSID` are all covered without any
+setup. An exact name also matches as the last key of a nested name, such as
+`user[auth]` or `auth[]`.
+
+Two more cases are covered:
+
+- **A return URL that carries a credential.** When a sign-in link is bounced through a
+  login page, the credential sits inside another parameter:
+  `?next=https%3A%2F%2Fapp.example.com%2Fcb%3Ftoken%3D...`. The whole value of `next`
+  is redacted. This applies when the sensitive name follows a `?`, `&`, `#` or `;`
+  inside the value, percent-encoded once or twice. A return URL with nothing sensitive
+  in it is left alone.
+- **Unusual separators.** A name is found after a `?`, `#` or `;` as well as after `&`,
+  and after a hash route, so `#/reset?x=1#access_token=...`, `#/cb/auth=...` and
+  `?a=1;token=...` are redacted. From the sensitive name on, everything up to the next
+  `&` is removed.
 
 ### Redacting your own parameters
 
 List any other parameter that holds something private, such as a shared link, an email
-address or a search term. Names match whole and ignore case:
+address or a search term. Names ignore case and match the whole name, or the last key of
+a nested one (`url` also covers `link[url]`):
 
 ```html
 <script
@@ -473,14 +493,39 @@ address or a search term. Names match whole and ignore case:
 Or `redactParams: ['url', 'email']` in `window.LinkrunnerConfig`, or the `redactParams`
 prop of `LinkrunnerScript`.
 
+### Keeping a parameter the built-in list redacts
+
+The built-in list goes by name, so it also catches parameters that are not secret on
+your site: a class or booking `session_id`, a coin's `inputToken`, a `pass=gold`
+membership tier. Pages that differ only in such a parameter then all report the same
+URL. List the names to leave as they are:
+
+```html
+<script
+  src="https://cdn.linkrunner.io/web/v1/lr.js"
+  data-token="YOUR_PROJECT_TOKEN"
+  data-keep-params="session_id,inputToken"
+  defer
+></script>
+```
+
+Or `keepParams: ['session_id']` in `window.LinkrunnerConfig`, or the `keepParams` prop
+of `LinkrunnerScript`. Names ignore case and match the whole name only: keeping `pass`
+does not keep `user[pass]`. Only keep a parameter you know never holds a credential on
+your site.
+
 ### What it does not cover
 
 - `code` and `state` are not redacted by default. Sites use `code` for coupons and
   referrals, and an OAuth authorization code cannot be redeemed without the verifier or
   client secret, which never appear in a URL. Add them to `data-redact-params` if you
   want them removed.
-- A secret inside the path, such as `/reset/<token>/`, is not recognised. Only query
-  strings and hashes are read.
+- `key` and `sid` are not redacted by default: most sites use them for something
+  public. A WordPress password-reset link carries its secret in `key`, so add `key` to
+  `data-redact-params` if your site sends such links to a page that loads the SDK.
+- A secret inside the path, such as `/reset/<token>/` or `;jsessionid=...`, is not
+  recognised. Only query strings and hashes are read.
+- A value with no name, such as `/verify?<token>`, is not recognised.
 - `event_data` you pass to `lr.track()` is sent as you give it.
 
 ## Payload encryption (optional)

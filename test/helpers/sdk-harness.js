@@ -106,7 +106,12 @@ function loadSdk(options) {
     },
     document: {
       currentScript: scriptTag,
-      querySelector: function () {
+      // options.canonical -> the href of the page's <link rel="canonical">. Every other
+      // selector is answered with the script tag, as before.
+      querySelector: function (selector) {
+        if (options.canonical && selector === 'link[rel="canonical"]') {
+          return { getAttribute: function (name) { return name === 'href' ? options.canonical : null; } };
+        }
         return scriptTag;
       },
       addEventListener: function () {},
@@ -163,7 +168,8 @@ function loadSdk(options) {
     TextEncoder: TextEncoder,
     localStorage: localStorage,
     sessionStorage: sessionStorage,
-    console: console,
+    // options.console -> to read what the SDK logs with debug on.
+    console: options.console || console,
     Intl: Intl,
     URL: URL,
     Date: createDateClass(clock),

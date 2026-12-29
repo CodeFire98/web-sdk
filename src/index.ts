@@ -40,6 +40,12 @@ declare global {
        * `password` are always redacted and need no entry here.
        */
       redactParams?: string[]
+      /**
+       * URL parameters the built-in list would redact and that hold nothing secret on
+       * your site, e.g. `['session_id']` for a class or booking id. Names match whole
+       * and ignore case. A name also in `redactParams` is still redacted.
+       */
+      keepParams?: string[]
     }
   }
 }

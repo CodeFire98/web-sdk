@@ -51,6 +51,12 @@ interface LinkrunnerScriptProps {
    * `password` are always redacted and need no entry here.
    */
   redactParams?: string[]
+  /**
+   * URL parameters the built-in list would redact and that hold nothing secret on
+   * your site, e.g. `['session_id']` for a class or booking id. Names match whole
+   * and ignore case. A name also in `redactParams` is still redacted.
+   */
+  keepParams?: string[]
 }
 
 export function LinkrunnerScript({
@@ -62,6 +68,7 @@ export function LinkrunnerScript({
   debug,
   hotstarPixelId,
   redactParams,
+  keepParams,
 }: LinkrunnerScriptProps) {
   const dataAttrs: Record<string, string> = {
     'data-token': token,
@@ -79,8 +86,12 @@ export function LinkrunnerScript({
     dataAttrs['data-hotstar-pixel-id'] = hotstarPixelId
   }
 
-  if (redactParams && redactParams.length) {
+  if (Array.isArray(redactParams) && redactParams.length) {
     dataAttrs['data-redact-params'] = redactParams.join(',')
+  }
+
+  if (Array.isArray(keepParams) && keepParams.length) {
+    dataAttrs['data-keep-params'] = keepParams.join(',')
   }
 
   if (spa === false) {
