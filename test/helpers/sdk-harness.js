@@ -9,7 +9,8 @@ var fs = require('fs');
 var path = require('path');
 var vm = require('vm');
 
-var CORE_PATH = path.join(__dirname, '..', '..', 'src', 'core.js');
+// LR_SDK_FILE=dist/lr.min.js runs the same tests on the build that visitors get.
+var CORE_PATH = path.resolve(__dirname, '..', '..', process.env.LR_SDK_FILE || 'src/core.js');
 var CORE_SOURCE = fs.readFileSync(CORE_PATH, 'utf8');
 
 var MINUTE = 60 * 1000;

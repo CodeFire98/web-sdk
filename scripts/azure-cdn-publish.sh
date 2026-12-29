@@ -5,14 +5,21 @@
 #   azure-cdn-publish.sh versioned <version> <dist-dir>
 #       Write-once upload of web/v<version>/lr.js and lr.min.js. An existing blob with the same
 #       bytes only gets its headers re-set; different bytes are refused.
+#   azure-cdn-publish.sh candidate <version> <dist-dir>
+#       Uploads only web/candidates/<run-id>-<attempt>/lr.js for the live smoke test.
+#   azure-cdn-publish.sh rollback <failed-version> -
+#       Restores the saved bytes and cache controls, conditional on the current alias.
+#       If it stops partway through, rerun the same command to finish restoring the pair.
 #   azure-cdn-publish.sh alias <version> <dist-dir>
-#       Moves web/v1/lr.js and web/v1/lr.min.js to <version>, never backward:
+#       Moves web/v1/lr.js and web/v1/lr.min.js to <version>, never backward. Both hold the
+#       minified build; the readable one stays at web/v<version>/lr.js:
 #       - The current alias's SDK version is read from its bytes (the _version the build embeds).
 #         A newer alias is left alone (a retried older run is a no-op). The same version with the
 #         same bytes is a no-op; the same version with different bytes is an error.
 #       - Every write is conditional on the ETag that was read (If-Match, or If-None-Match: * when
 #         the alias does not exist yet). If another run wrote in between, the alias is read again
 #         and the decision is made again.
+#       - Both rollback copies are stored before either alias is written.
 #       - If the second alias fails after the first was written, the first goes back to the bytes
 #         it had, but only If-Match the ETag our own write returned. If someone wrote after us,
 #         their (newer) write is kept.
@@ -33,7 +40,7 @@ die() {
 }
 
 usage() {
-  echo "usage: $0 versioned|alias <version> <dist-dir>" >&2
+  echo "usage: $0 versioned|candidate|alias|rollback <version> <dist-dir>" >&2
   exit 2
 }
 
@@ -41,7 +48,7 @@ usage() {
 CMD="$1"
 VERSION="$2"
 DIST="$3"
-[[ "$CMD" == versioned || "$CMD" == alias ]] || usage
+[[ "$CMD" =~ ^(versioned|candidate|alias|rollback)$ ]] || usage
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version must be x.y.z, got '$VERSION'"
 : "${AZ_CONTAINER:?AZ_CONTAINER is required}"
 
@@ -56,12 +63,13 @@ MAX_ATTEMPTS=5
 FILES=(lr.js lr.min.js)
 CONTENT_TYPE="application/javascript"
 CACHE_IMMUTABLE="public,max-age=31536000,immutable"
-CACHE_ALIAS="public,max-age=0,must-revalidate"
+# Browsers revalidate on each page load. Front Door can cache each copy for 60 seconds.
+CACHE_ALIAS="public,max-age=0,s-maxage=60,must-revalidate"
+ALIAS_BUILD=lr.min.js
 
 WORK="$(mktemp -d)"
-# alias mode: any exit before both aliases are verified (including die on an unexpected storage
-# error) first rolls back our own writes, so lr.js and lr.min.js are never left on different
-# versions by this run. The rollback runs in a subshell so a die inside it cannot skip the cleanup.
+# An early promotion exit attempts to undo its own writes. The subshell keeps a
+# storage error during recovery from skipping cleanup.
 ALIAS_STATE=idle # idle | writing | complete | rolled-back
 on_exit() {
   local rc=$?
@@ -69,6 +77,8 @@ on_exit() {
     echo "::error::alias publish stopped early (exit $rc); rolling back our writes" >&2
     (rollback_aliases) || true
     rc=1
+  elif [[ "$CMD" == rollback && $rc -ne 0 ]]; then
+    report_failed_rollback
   fi
   rm -rf "$WORK"
   exit "$rc"
@@ -106,11 +116,12 @@ run_hook() {
 # read_blob <name> <out-file>: sets READ_ETAG and writes the bytes of exactly that ETag.
 # Returns 0 found, 1 not found, 2 changed while reading (read again). Any other error exits.
 read_blob() {
-  local name="$1" out="$2"
+  local name="$1" out="$2" properties
   if [[ -n "${AZ_CDN_TEST_READ_HOOK:-}" ]] && ! "$AZ_CDN_TEST_READ_HOOK" "$name"; then
     die "could not read $name (test hook)"
   fi
-  if READ_ETAG="$(blob show --name "$name" --query properties.etag -o tsv 2>"$ERR")"; then
+  if properties="$(blob show --name "$name" --query '{etag:properties.etag, cache:properties.contentSettings.cacheControl}' -o json 2>"$ERR")"; then
+    IFS=$'\t' read -r READ_ETAG READ_CACHE < <(jq -r '[.etag, .cache // ""] | @tsv' <<< "$properties")
     [[ -n "$READ_ETAG" ]] || die "no ETag for $name"
     if blob download --name "$name" --file "$out" --if-match "$READ_ETAG" --overwrite --no-progress -o none 2>"$ERR"; then
       return 0
@@ -139,10 +150,12 @@ put() {
   return 1
 }
 
-for file in "${FILES[@]}"; do
-  [[ -f "$DIST/$file" ]] || die "$DIST/$file is missing"
-  [[ "$(sdk_version "$DIST/$file")" == "$VERSION" ]] || die "$DIST/$file does not contain SDK $VERSION"
-done
+if [[ "$CMD" != rollback ]]; then
+  for file in "${FILES[@]}"; do
+    [[ -f "$DIST/$file" ]] || die "$DIST/$file is missing"
+    [[ "$(sdk_version "$DIST/$file")" == "$VERSION" ]] || die "$DIST/$file does not contain SDK $VERSION"
+  done
+fi
 
 publish_versioned() {
   local file name src expected attempt rc published
@@ -185,12 +198,38 @@ publish_versioned() {
   done
 }
 
-declare -A WROTE_ETAG=() HAD_PREVIOUS=()
+publish_candidate() {
+  [[ "${AZ_CDN_CANDIDATE_ID:-}" =~ ^[0-9]+-[0-9]+$ ]] || die "invalid candidate run ID"
+  local name="web/candidates/$AZ_CDN_CANDIDATE_ID/lr.js"
+  if ! put "$DIST/$ALIAS_BUILD" "$name" "$CACHE_ALIAS" --if-none-match '*'; then
+    read_blob "$name" "$WORK/candidate" || die "could not read $name"
+    cmp -s "$WORK/candidate" "$DIST/$ALIAS_BUILD" || die "$name has different bytes"
+    [[ "$READ_CACHE" == "$CACHE_ALIAS" ]] || die "$name has different cache headers"
+  fi
+}
 
-# advance_alias <file>: returns 0 when the alias is at our version or newer, 1 on failure.
+declare -A WROTE_ETAG=() HAD_PREVIOUS=() PREVIOUS_CACHE=() RESTORE_CACHE=() SAVED_CACHE=()
+
+save_previous() {
+  local file="$1" backup="web/rollback/$VERSION/$1" cache="$2" rc=0
+  put "$WORK/$file.previous" "$backup" "$cache" --if-none-match '*' || rc=$?
+  if [[ $rc -eq 2 ]]; then
+    read_blob "$backup" "$WORK/$file.backup" &&
+      cmp -s "$WORK/$file.previous" "$WORK/$file.backup" &&
+      [[ "$READ_CACHE" == "$cache" ]]
+  else
+    [[ $rc -eq 0 ]]
+  fi
+}
+
+# In backup mode, save an older alias without advancing it.
 advance_alias() {
-  local file="$1" name="web/v1/$1" src="$DIST/$1"
-  local ours current attempt rc
+  local file="$1" phase="${2:-write}" name="web/v1/$1" src="$DIST/$ALIAS_BUILD"
+  local ours current attempt rc cache_before cache="$CACHE_ALIAS"
+  if [[ "$CMD" == rollback ]]; then
+    src="$WORK/$file.restore"
+    cache="${RESTORE_CACHE[$file]}"
+  fi
   local previous="$WORK/$file.previous"
   local -a condition
   ours="$(sha "$src")"
@@ -207,7 +246,12 @@ advance_alias() {
         echo "::error::cannot read the SDK version of the current $name; refusing to guess" >&2
         return 1
       fi
-      if [[ "$current" == "$VERSION" ]]; then
+      if [[ "$CMD" == rollback ]]; then
+        if [[ "$(sha "$previous")" == "$ours" && "$READ_CACHE" == "$cache" ]]; then
+          return 0
+        fi
+        [[ "$current" == "$VERSION" ]] || die "refusing rollback of $name at $current"
+      elif [[ "$current" == "$VERSION" ]]; then
         if [[ "$(sha "$previous")" == "$ours" ]]; then
           echo "$name is already at $VERSION"
           return 0
@@ -215,13 +259,29 @@ advance_alias() {
         echo "::error::$name is at $VERSION but holds different bytes; inspect it before retrying" >&2
         return 1
       fi
-      if newer_than "$current" "$VERSION"; then
+      if [[ "$CMD" == alias ]] && newer_than "$current" "$VERSION"; then
         echo "::notice::$name is at newer $current; leaving it (this run publishes $VERSION)"
         return 0
       fi
       condition=(--if-match "$READ_ETAG")
       HAD_PREVIOUS[$file]=true
+      PREVIOUS_CACHE[$file]="$READ_CACHE"
+      if [[ "$phase" == backup ]]; then
+        cache_before="$READ_CACHE"
+        save_previous "$file" "$cache_before" || die "could not save rollback copy for $name"
+        mv "$previous" "$WORK/$file.saved" || return 1
+        SAVED_CACHE[$file]="$cache_before"
+        return 0
+      fi
+      if [[ "$CMD" == alias ]] &&
+        { ! cmp -s "$previous" "$WORK/$file.saved" ||
+          [[ "$READ_CACHE" != "${SAVED_CACHE[$file]:-}" ]]; }; then
+        die "$name no longer matches its rollback copy"
+      fi
     else
+      [[ "$CMD" == alias ]] || die "$name is missing, refusing rollback"
+      [[ "$phase" != backup ]] || return 0
+      [[ ! -f "$WORK/$file.saved" ]] || die "$name disappeared after its rollback copy was saved"
       condition=(--if-none-match '*')
       HAD_PREVIOUS[$file]=false
     fi
@@ -231,10 +291,10 @@ advance_alias() {
       return 1
     fi
     rc=0
-    put "$src" "$name" "$CACHE_ALIAS" "${condition[@]}" || rc=$?
+    put "$src" "$name" "$cache" "${condition[@]}" || rc=$?
     if [[ $rc -eq 0 ]]; then
       WROTE_ETAG[$file]="$PUT_ETAG"
-      echo "$name advanced to $VERSION${current:+ from $current}"
+      echo "$name now contains SDK $(sdk_version "$src")"
       return 0
     elif [[ $rc -eq 2 ]]; then
       echo "$name changed since it was read; reading again"
@@ -254,9 +314,13 @@ verify_alias() {
     echo "::error::$name is missing after the update" >&2
     return 1
   fi
+  if [[ "$CMD" == rollback ]]; then
+    cmp -s "$WORK/$file.now" "$WORK/$file.restore" && [[ "$READ_CACHE" == "${RESTORE_CACHE[$file]}" ]]
+    return $?
+  fi
   current="$(sdk_version "$WORK/$file.now")"
   if [[ "$current" == "$VERSION" ]]; then
-    [[ "$(sha "$WORK/$file.now")" == "$(sha "$DIST/$file")" ]] && return 0
+    [[ "$(sha "$WORK/$file.now")" == "$(sha "$DIST/$ALIAS_BUILD")" ]] && return 0
     echo "::error::$name is at $VERSION but does not hold this build's bytes" >&2
     return 1
   fi
@@ -274,7 +338,7 @@ rollback_aliases() {
     name="web/v1/$file"
     rc=0
     if [[ "${HAD_PREVIOUS[$file]}" == true ]]; then
-      put "$WORK/$file.previous" "$name" "$CACHE_ALIAS" --if-match "$etag" || rc=$?
+      put "$WORK/$file.previous" "$name" "${PREVIOUS_CACHE[$file]}" --if-match "$etag" || rc=$?
     else
       blob delete --name "$name" --if-match "$etag" 2>"$ERR" || { condition_failed && rc=2 || rc=1; }
     fi
@@ -293,6 +357,10 @@ rollback_aliases() {
 }
 
 publish_alias() {
+  local file
+  for file in "${FILES[@]}"; do
+    advance_alias "$file" backup || exit 1
+  done
   ALIAS_STATE=writing
   if advance_alias lr.js && advance_alias lr.min.js && verify_alias lr.js && verify_alias lr.min.js; then
     ALIAS_STATE=complete
@@ -303,7 +371,47 @@ publish_alias() {
   exit 1
 }
 
+report_failed_rollback() {
+  local file name
+  for file in "${FILES[@]}"; do
+    name="web/v1/$file"
+    (
+      local rc=0 version
+      read_blob "$name" "$WORK/$file.status" 2>/dev/null || rc=$?
+      case "$rc" in
+        0)
+          version="$(sdk_version "$WORK/$file.status")"
+          printf '%s currently at origin: %s\n' "$name" "${version:-unrecognized SDK version}"
+          ;;
+        1) printf '%s currently at origin: missing\n' "$name" ;;
+        *) exit 1 ;;
+      esac
+    ) || printf '%s currently at origin: could not verify\n' "$name"
+  done >&2
+  printf 'Retry rollback: gh workflow run deploy-cdn.yml --repo linkrunner-labs/web-sdk --ref main -f operation=rollback -f version=%s\n' "$VERSION" >&2
+}
+
+restore_aliases() {
+  local file previous_version current
+  for file in "${FILES[@]}"; do
+    read_blob "web/rollback/$VERSION/$file" "$WORK/$file.restore" || die "rollback copy of $file unavailable"
+    RESTORE_CACHE[$file]="$READ_CACHE"
+    previous_version="$(sdk_version "$WORK/$file.restore")"
+    if [[ ! "$previous_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || ! newer_than "$VERSION" "$previous_version"; then
+      die "invalid rollback copy for $file"
+    fi
+    read_blob "web/v1/$file" "$WORK/$file.current" || die "current $file unavailable"
+    current="$(sdk_version "$WORK/$file.current")"
+    if [[ "$current" != "$VERSION" ]] && ! cmp -s "$WORK/$file.current" "$WORK/$file.restore"; then
+      die "refusing to roll back $file at $current"
+    fi
+  done
+  advance_alias lr.js && advance_alias lr.min.js && verify_alias lr.js && verify_alias lr.min.js
+}
+
 case "$CMD" in
+  candidate) publish_candidate ;;
+  rollback) restore_aliases ;;
   versioned) publish_versioned ;;
   alias) publish_alias ;;
 esac

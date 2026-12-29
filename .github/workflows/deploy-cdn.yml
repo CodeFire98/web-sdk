@@ -5,12 +5,36 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [promote, rollback]
+        required: true
+      version:
+        description: "Version to undo (rollback only, x.y.z)"
+        type: string
+
+concurrency:
+  group: cdn-${{ github.event_name == 'workflow_dispatch' && 'release' || github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
+env:
+  AZURE_TENANT_ID: 6b89a3e6-86e0-4f60-8b85-c510f955eb6b
+  AZURE_SUBSCRIPTION_ID: 7221ced8-bd0d-4071-b6e3-18008a7ba1d5
+  AZ_ACCOUNT: lrprodpublic
+  AZ_CONTAINER: lr-prod-cdn-linkrunner-io
+  AFD_RESOURCE_GROUP: rg-lr-prod-frontdoor
+  AFD_PROFILE: afd-lr-prod
+  AFD_ENDPOINT: lr-public
+
 jobs:
   build:
+    if: inputs.operation != 'rollback'
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -26,7 +50,13 @@ jobs:
 
       - run: npm run build
 
+      - name: Run the tests on the hosted build
+        run: npm test
+        env:
+          LR_SDK_FILE: dist/lr.min.js
+
       - name: Verify build version
+        id: version
         shell: bash
         run: |
           set -euo pipefail
@@ -49,7 +79,7 @@ jobs:
           NODE
           mkdir -p deploy-artifacts
           cp dist/lr.js dist/lr.min.js deploy-artifacts/
-          printf '%s' "$version" > deploy-artifacts/version.txt
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Upload verified deployment artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -63,6 +93,7 @@ jobs:
   # request and push. Azurite runs through docker run, not a service container: it needs the
   # --skipApiVersionCheck flag, and service containers cannot set the command.
   azure-publish-script-test:
+    if: inputs.operation != 'rollback'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -80,90 +111,105 @@ jobs:
   # endpoint. GitHub-hosted runner on purpose: this repo is public, so never a self-hosted one.
   # Skipped until the repo variable AZURE_CDN_CLIENT_ID is set.
   #
-  # No concurrency group: GitHub cancels a *pending* run in a group when a newer one queues, even
-  # with cancel-in-progress: false. Overlapping runs are safe: versioned files are write-once, and
-  # the web/v1 aliases only move forward (scripts/azure-cdn-publish.sh compares SDK versions and
-  # writes with If-Match, so a retried older run never moves web/v1 backward and a rollback never
-  # overwrites a newer write).
-  deploy-azure:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.AZURE_CDN_CLIENT_ID != ''
+  stage-candidate:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.operation == 'promote' && vars.AZURE_CDN_CLIENT_ID != ''
     needs: [build, azure-publish-script-test]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     environment: azure-cdn
     permissions:
       contents: read
       id-token: write
-    env:
-      # Not secrets: Linkrunner's Azure tenant and the lr-prod subscription.
-      AZURE_TENANT_ID: 6b89a3e6-86e0-4f60-8b85-c510f955eb6b
-      AZURE_SUBSCRIPTION_ID: 7221ced8-bd0d-4071-b6e3-18008a7ba1d5
-      AZ_ACCOUNT: lrprodpublic
-      AZ_CONTAINER: lr-prod-cdn-linkrunner-io
-      AFD_RESOURCE_GROUP: rg-lr-prod-frontdoor
-      AFD_PROFILE: afd-lr-prod
-      AFD_ENDPOINT: lr-public
+    outputs:
+      candidate_id: ${{ steps.stage.outputs.candidate_id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Download verified deployment artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: web-sdk-cdn-${{ github.sha }}
           path: dist
-
-      - name: Verify downloaded artifacts
-        id: version
-        shell: bash
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CDN_CLIENT_ID }}
+          tenant-id: ${{ env.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+      - name: Publish the candidate under a run-specific URL
+        id: stage
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          set -euo pipefail
-          version="$(cat dist/version.txt)"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          VERSION="$version" node <<'NODE'
-          const fs = require('fs');
-          const version = process.env.VERSION;
-          for (const file of ['dist/lr.js', 'dist/lr.min.js']) {
-            const contents = fs.readFileSync(file, 'utf8');
-            const match = contents.match(/_version\s*=\s*["']([^"']+)["']/);
-            if (!match || match[1] !== version) throw new Error(`${file} does not contain SDK ${version}`);
-          }
-          NODE
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          export AZ_CDN_CANDIDATE_ID="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          bash scripts/azure-cdn-publish.sh candidate "$VERSION" dist
+          echo "candidate_id=$AZ_CDN_CANDIDATE_ID" >> "$GITHUB_OUTPUT"
 
-      - name: Sign in to Azure
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+  smoke-candidate:
+    needs: [build, stage-candidate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: web-sdk-cdn-${{ github.sha }}
+          path: dist
+      - name: Install browser test tooling
+        run: |
+          npm install --prefix "$RUNNER_TEMP/cdn-smoke" --no-save --no-package-lock playwright-core@1.65.1
+          "$RUNNER_TEMP/cdn-smoke/node_modules/.bin/playwright-core" install --with-deps chromium webkit firefox
+      - name: Verify the live candidate's bytes, cache hit and browser events
+        env:
+          NODE_PATH: ${{ runner.temp }}/cdn-smoke/node_modules
+          CANDIDATE_ID: ${{ needs.stage-candidate.outputs.candidate_id }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: node scripts/cdn-smoke.cjs "https://cdn.linkrunner.io/web/candidates/$CANDIDATE_ID/lr.js" "$VERSION" dist/lr.min.js
+
+  deploy-azure:
+    if: >-
+      always() && !cancelled() && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && vars.AZURE_CDN_CLIENT_ID != '' &&
+      (inputs.operation == 'rollback' || (inputs.operation == 'promote' &&
+      needs.build.result == 'success' && needs.smoke-candidate.result == 'success'))
+    needs: [build, smoke-candidate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: azure-cdn
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.operation == 'promote'
+        with:
+          name: web-sdk-cdn-${{ github.sha }}
+          path: dist
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ vars.AZURE_CDN_CLIENT_ID }}
           tenant-id: ${{ env.AZURE_TENANT_ID }}
           subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Upload immutable versioned artifacts
+      - name: Publish the verified build
+        if: inputs.operation == 'promote'
         env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: bash scripts/azure-cdn-publish.sh versioned "$VERSION" dist
-
-      - name: Advance hosted v1 aliases (never backward)
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: bash scripts/azure-cdn-publish.sh alias "$VERSION" dist
-
-      - name: Purge hosted v1 from Front Door
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          set -euo pipefail
-          # The aliases are served with max-age=0, so Front Door revalidates them anyway; the purge
-          # drops any compressed copy it still holds. Without --no-wait the command returns when
-          # the purge has finished; timeout bounds each attempt.
-          for attempt in 1 2 3; do
-            if timeout 900 az afd endpoint purge \
-              --resource-group "$AFD_RESOURCE_GROUP" \
-              --profile-name "$AFD_PROFILE" \
-              --endpoint-name "$AFD_ENDPOINT" \
-              --domains cdn.linkrunner.io \
-              --content-paths "/web/v1/*"; then
-              exit 0
-            fi
-            if [[ "$attempt" -lt 3 ]]; then
-              sleep "$((attempt * 10))"
-            fi
-          done
-          echo "::error::Front Door purge did not finish after 3 attempts"
-          exit 1
+          bash scripts/azure-cdn-publish.sh versioned "$VERSION" dist
+          bash scripts/azure-cdn-publish.sh alias "$VERSION" dist
+
+      - name: Restore the previous hosted files
+        if: inputs.operation == 'rollback'
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash scripts/azure-cdn-publish.sh rollback "$VERSION" -
+
+      - name: Request a Front Door purge
+        continue-on-error: true
+        run: |
+          timeout 30 az afd endpoint purge \
+            --resource-group "$AFD_RESOURCE_GROUP" \
+            --profile-name "$AFD_PROFILE" \
+            --endpoint-name "$AFD_ENDPOINT" \
+            --domains cdn.linkrunner.io \
+            --content-paths "/web/v1/*" \
+            --no-wait
